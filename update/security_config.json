@@ -1,0 +1,36 @@
+{
+    "defaults": {
+        "invite_block": true,
+        "mention_limit": 5,
+        "everyone_ping_block": true,
+        "scam_filter": true,
+        "token_leak_block": true,
+        "dangerous_files": true,
+        "advanced_url": true,
+        "dm_report_limit": true,
+        "dm_report_cooldown_sec": 120,
+        "command_rate_limit": true,
+        "command_burst": 6,
+        "command_window_sec": 8.0,
+        "restore_requires_manage_messages": true,
+        "dangerous_role_alert": true,
+        "webhook_alert": true,
+        "channel_nuke_alert": true,
+        "channel_nuke_threshold": 3,
+        "channel_nuke_window_sec": 12.0,
+        "new_account_days_warn": 7,
+        "max_message_length": 2000,
+        "honeypot_enabled": false,
+        "honeypot_channel_id": null,
+        "security_log_channel_id": null,
+        "trusted_role_ids": [],
+        "immune_role_ids": []
+    },
+    "guilds": {
+        "1510562009362731078": {
+            "security_log_channel_id": 1510640781604421803,
+            "honeypot_channel_id": null,
+            "honeypot_enabled": false
+        }
+    }
+}

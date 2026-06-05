@@ -1,0 +1,8 @@
+{
+  "token": "ここは見せられん",
+  "vt_api_key": "上と同じく",
+  "prefix": "!",
+  "owner_ids": [1165433598518767666],
+  "dm_report_cooldown_sec": 120,
+  "dm_report_mode": "all"
+}
