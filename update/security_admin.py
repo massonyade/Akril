@@ -54,7 +54,8 @@ class SecurityAdmin(commands.Cog):
             "**`!sec toggle <項目>`** — ON/OFF 切替\n"
             "**`!sec log #channel`** — 専用ログチャンネル\n"
             "**`!sec honeypot #channel`** — ハニーポット設置\n"
-            "**`!sec trust @role`** — 監視除外ロール追加\n"
+            "**`!sec trust @role`** — 全監視除外ロール追加\n"
+            "**`!sec urlbypass @role`** — URLフィルター除外ロール追加/解除\n"
             "**`!sec lockdown`** — 緊急ロックダウン（送信禁止）\n"
             "**`!sec unlock`** — ロックダウン解除\n\n"
             f"切替可能項目: `{', '.join(TOGGLE_KEYS)}`",
@@ -73,11 +74,14 @@ class SecurityAdmin(commands.Cog):
                 val = "🟢 ON" if val else "🔴 OFF"
             lines.append(f"**{key}:** {val}")
 
-        log_id = s.get("security_log_channel_id")
-        hp_id = s.get("honeypot_channel_id")
+        log_id  = s.get("security_log_channel_id")
+        hp_id   = s.get("honeypot_channel_id")
+        bypass  = s.get("url_bypass_role_ids", [])
+        bypass_str = ", ".join(f"<@&{r}>" for r in bypass) if bypass else "なし"
         extra = (
             f"\n**security_log:** {f'<#{log_id}>' if log_id else '未設定（gatekeeper等を利用）'}\n"
-            f"**honeypot:** {f'<#{hp_id}>' if hp_id else '未設定'}"
+            f"**honeypot:** {f'<#{hp_id}>' if hp_id else '未設定'}\n"
+            f"**URLバイパスロール:** {bypass_str}"
         )
         embed = self._embed(
             f"セキュリティ設定 — {ctx.guild.name}",
@@ -156,6 +160,26 @@ class SecurityAdmin(commands.Cog):
                 f"{role.mention} をセキュリティ監視の除外対象にしました。",
                 discord.Color.green(),
             )
+        )
+
+    @sec.command(name="urlbypass")
+    @commands.has_permissions(administrator=True)
+    async def sec_urlbypass(self, ctx: commands.Context, role: discord.Role) -> None:
+        """URLフィルターをバイパスするロールを追加/解除します（トグル）"""
+        s = get_guild_security_settings(ctx.guild.id)
+        bypass = list(s.get("url_bypass_role_ids", []))
+        if role.id in bypass:
+            bypass.remove(role.id)
+            action = "解除"
+            color = discord.Color.dark_gray()
+        else:
+            bypass.append(role.id)
+            action = "追加"
+            color = discord.Color.green()
+        set_guild_security_toggle(ctx.guild.id, "url_bypass_role_ids", bypass)
+        msg = f"{role.mention} のURLフィルタースキップを **{action}** しました。\n現在の対象ロール数: **{len(bypass)}件**"
+        await ctx.send(
+            embed=self._embed("🔗 URLバイパスロール更新", msg, color)
         )
 
     @sec.command(name="lockdown")

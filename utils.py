@@ -50,6 +50,7 @@ SECURITY_DEFAULTS: dict[str, Any] = {
     "security_log_channel_id": None,
     "immune_role_ids": [],
     "trusted_role_ids": [],
+    "url_bypass_role_ids": [],
 }
 
 URL_RE = re.compile(
@@ -100,23 +101,197 @@ DANGEROUS_PERMISSIONS = discord.Permissions(
 )
 
 
+def write_json_atomic(path: str, data: Any, indent: int = 4) -> bool:
+    """JSON を原子的に書き出す。成功したら True。
+
+    各 Cog が持っている独自の `_save()` から呼ぶための公開ヘルパー。
+    監査で分かったこと: economy / blackjack / stock / farm / lottery など
+    **25 個のモジュールが自前で `open(path,"w")` + `json.dump()` をしていた。**
+    この書き方だと書き込み中に落ちた時点でファイルが途中までになり、
+    次の `_load()` が JSONDecodeError を掴んで `{}` を返す。
+    つまり **残高や戦績が丸ごと消えたのと同じ状態**になる。
+
+    手順は save_json と同じ。一時ファイルへ書き切ってから差し替える。
+    """
+    directory = os.path.dirname(path) or "."
+    tmp = f"{path}.tmp"
+    try:
+        os.makedirs(directory, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=indent, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+    except (OSError, TypeError, ValueError) as e:
+        print(f"[utils][エラー] {os.path.basename(path)} の書き込みに失敗: {e}")
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        return False
+
+    try:
+        if os.path.exists(path):
+            try:
+                os.replace(path, f"{path}.bak")
+            except OSError:
+                pass
+        os.replace(tmp, path)
+        return True
+    except OSError as e:
+        print(f"[utils][エラー] {os.path.basename(path)} の差し替えに失敗: {e}")
+        return False
+
+
+def read_json_or_bak(path: str, default: Any) -> Any:
+    """JSON を読む。壊れていたら .bak を試し、それも駄目なら default。
+
+    各 Cog の `_load()` が `except: return {}` で全損を黙って受け入れていた。
+    そこを差し替えるための公開ヘルパー。
+    """
+    if not os.path.exists(path):
+        return default
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as e:
+        print(f"[utils][警告] {os.path.basename(path)} を読めません: {e}")
+
+    bak = f"{path}.bak"
+    if os.path.exists(bak):
+        try:
+            with open(bak, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            print(f"[utils] {os.path.basename(bak)} から復元しました")
+            return data
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError):
+            pass
+    print(f"[utils][警告] {os.path.basename(path)} は復元できませんでした")
+    return default
+
+
 def load_json(filename: str, default: Any) -> Any:
+    """JSON を読む。壊れていたら直前の正常な内容（.bak）へ自動で戻す。
+
+    なぜ .bak を見るか:
+      旧実装は JSONDecodeError を掴んだら黙って default を返していた。
+      書き込み中に落ちてファイルが途中までしか書かれていると、
+      次の起動で **economy.json などが丸ごと初期化されたように見える**。
+      しかも save_json が上からその default を書き戻すので、
+      壊れたことに誰も気づかないまま全データが消える。
+      save_json 側を原子的にした上で、読み側でも .bak に退避できるようにする。
+    """
     path = filename if os.path.isabs(filename) else os.path.join(BASE_DIR, filename)
     if not os.path.exists(path):
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(default, f, indent=4, ensure_ascii=False)
-        return default
-    with open(path, "r", encoding="utf-8") as f:
         try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(default, f, indent=4, ensure_ascii=False)
+        except OSError as e:
+            print(f"[utils] {path} を作成できませんでした: {e}")
+        return default
+
+    try:
+        with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
-        except json.JSONDecodeError:
-            return default
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as e:
+        print(f"[utils][警告] {os.path.basename(path)} を読めません: {e}")
+
+    # 壊れたファイルは消さずに退避しておく。原因を後から追えるようにする。
+    try:
+        broken = f"{path}.broken"
+        if os.path.exists(broken):
+            os.remove(broken)
+        os.replace(path, broken)
+        print(f"[utils] 壊れたファイルを {os.path.basename(broken)} に退避しました")
+    except OSError:
+        pass
+
+    bak = f"{path}.bak"
+    if os.path.exists(bak):
+        try:
+            with open(bak, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            print(f"[utils] {os.path.basename(bak)} から復元しました")
+            save_json(path, data)
+            return data
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError) as e:
+            print(f"[utils][警告] バックアップも読めません: {e}")
+
+    print(f"[utils][警告] {os.path.basename(path)} を初期値で作り直します")
+    return default
 
 
 def save_json(filename: str, data: Any) -> None:
+    """JSON を**原子的に**書く。
+
+    旧実装は開いたファイルへ直接 json.dump していた。
+    停電・強制終了・書き込み中の例外でファイルが途中までになり、
+    次回起動時に読めなくなる（= データ全損）経路があった。
+
+    手順:
+      ① 同じフォルダの一時ファイルに書き切って flush + fsync
+      ② 既存ファイルを .bak へ退避（1世代）
+      ③ os.replace で差し替える（同一ボリュームなら Windows でも原子的）
+    途中で落ちても、元ファイルか .bak のどちらかは必ず無傷で残る。
+    """
     path = filename if os.path.isabs(filename) else os.path.join(BASE_DIR, filename)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=4, ensure_ascii=False)
+    directory = os.path.dirname(path) or "."
+    tmp = f"{path}.tmp"
+
+    try:
+        os.makedirs(directory, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=4, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+    except (OSError, TypeError, ValueError) as e:
+        # シリアライズ失敗でも元ファイルは触っていないので無傷
+        print(f"[utils][エラー] {os.path.basename(path)} の書き込みに失敗: {e}")
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        return
+
+    try:
+        if os.path.exists(path):
+            bak = f"{path}.bak"
+            try:
+                os.replace(path, bak)
+            except OSError:
+                pass
+        os.replace(tmp, path)
+    except OSError as e:
+        print(f"[utils][エラー] {os.path.basename(path)} の差し替えに失敗: {e}")
+
+
+def owner_ids() -> set[int]:
+    """Bot の持ち主（config.json の owner_ids）。
+
+    以前はここに制作者の Discord ID を直接書いていたが、
+    公開にあたって設定へ移した。空なら「持ち主は居ない」扱いになり、
+    持ち主専用の機能は**誰も使えない**。
+    """
+    try:
+        raw = load_config().get("owner_ids", []) or []
+    except Exception:  # noqa: BLE001 — 設定が壊れていても止めない
+        return set()
+    out = set()
+    for x in raw:
+        try:
+            out.add(int(x))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def is_owner_id(user_id: Any) -> bool:
+    """この人は Bot の持ち主か。owner_ids が空なら常に False。"""
+    try:
+        return int(user_id) in owner_ids()
+    except (TypeError, ValueError):
+        return False
 
 
 def load_config() -> dict[str, Any]:
@@ -136,8 +311,29 @@ def load_config() -> dict[str, Any]:
     return cfg
 
 
+#  Discord 側の上限。超えると送信時に HTTPException で落ちる。
+EMBED_TITLE_LIMIT = 256
+EMBED_DESC_LIMIT  = 4096
+
+
 def create_embed(title: str, description: str, color=discord.Color.blue()) -> discord.Embed:
-    return discord.Embed(title=title, description=description, color=color)
+    """埋め込みを作る。**上限を超えた分はここで切り詰める。**
+
+    なぜここで切るか:
+      この関数は 170 箇所以上から呼ばれており、
+      引数にユーザーの入力（コマンドの文字列引数やメッセージ本文）が
+      そのまま入る箇所がいくつもある。Discord のメッセージは最大 4000 文字
+      あるので、長い入力を渡されると description の上限 4096 を超えて
+      送信が例外になり、**コマンドが応答を返せなくなる**。
+      呼び出し側を全部直すより、出口で必ず収まるようにするほうが確実。
+    """
+    t = str(title) if title is not None else ""
+    d = str(description) if description is not None else ""
+    if len(t) > EMBED_TITLE_LIMIT:
+        t = t[:EMBED_TITLE_LIMIT - 1] + "…"
+    if len(d) > EMBED_DESC_LIMIT:
+        d = d[:EMBED_DESC_LIMIT - 20] + "\n…（以下省略）"
+    return discord.Embed(title=t, description=d, color=color)
 
 
 def load_security_file() -> dict[str, Any]:

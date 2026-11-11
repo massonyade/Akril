@@ -1,10 +1,8 @@
 import asyncio
 import os
-import re
 import time
 from collections import defaultdict
 from datetime import timedelta
-from typing import Union
 
 import aiohttp
 import discord
@@ -18,11 +16,11 @@ from utils import (
     dangerous_attachment,
     extract_urls,
     get_guild_security_settings,
-    has_invite,
     has_scam_pattern,
     has_token_leak,
     is_trusted_member,
     is_url_allowed,
+    normalize_host,
     load_config,
     load_json,
     save_json,
@@ -49,6 +47,15 @@ intents.presences = True
 intents.reactions = True
 
 bot = commands.Bot(command_prefix=config["prefix"], intents=intents, help_command=None)
+
+
+def _display(member) -> str:
+    """スマホ版で mention が文字化けする問題を回避。
+    「表示名 (<@ID>)」形式で返す。退出済みメンバーは name を使用。"""
+    name = (getattr(member, "display_name", None)
+            or getattr(member, "name", None)
+            or str(getattr(member, "id", "?")))
+    return f"**{name}** ({member.mention})"
 
 
 def get_guild_data(guild_id):
@@ -148,47 +155,79 @@ async def inspect_security_message(message: discord.Message) -> bool:
     settings = get_guild_security_settings(
         message.guild.id, data_store=data_store, config=config
     )
-    if is_trusted_member(message.author, settings):
-        return False
+
+    # ── 信頼と免除の切り分け（2026-09-12 変更）────────────────────
+    # 旧実装はここで `if is_trusted_member(...): return False` として
+    # **管理者と免除ロールを全検査から素通りさせていた。**
+    # 管理者アカウントが1つ乗っ取られるだけで、
+    # トークン漏洩も詐欺リンクも危険ファイルも一切止まらなくなる。
+    #
+    # 一方で管理者に URL 制限や長文制限をかけると運用が回らない。
+    # そこで検査を2種類に分けた。
+    #   ・緩めてよい判定 … URL許可制・長文・メンション数・everyone・ハニーポット
+    #   ・緩めない判定   … トークン漏洩・詐欺/フィッシング・危険な添付ファイル
+    # 後者は「本人の意思でやるはずがない＝乗っ取りか事故」なので、
+    # 権限に関係なく必ず止める。
+    trusted = is_trusted_member(message.author, settings)
+    if not trusted:
+        # trusted_role_ids は設定に存在するのに読むコードが無く、
+        # 設定しても何も起きない死んだ項目だった。ここで初めて意味を持たせる。
+        soft_ids = {int(r) for r in settings.get("trusted_role_ids", []) if r}
+        if soft_ids and soft_ids & {r.id for r in getattr(message.author, "roles", [])}:
+            trusted = True
 
     content = message.content or ""
     violations = []
     action_delete = False
     action_timeout = False
+    action_kick = False
+    action_ban = False
 
-    if len(content) > int(settings.get("max_message_length", 2000)):
-        violations.append("異常に長いメッセージ")
-        action_delete = True
+    # ── 緩めてよい判定（信頼済みは飛ばす）────────────────────────
+    if not trusted:
+        if len(content) > int(settings.get("max_message_length", 2000)):
+            violations.append("異常に長いメッセージ")
+            action_delete = True
 
-    honeypot_id = settings.get("honeypot_channel_id")
-    if settings.get("honeypot_enabled") and honeypot_id:
-        if message.channel.id == int(honeypot_id):
-            violations.append("ハニーポットチャンネルへの投稿")
+        honeypot_id = settings.get("honeypot_channel_id")
+        if settings.get("honeypot_enabled") and honeypot_id:
+            if message.channel.id == int(honeypot_id):
+                violations.append("ハニーポットチャンネルへの投稿")
+                action_delete = True
+                action_timeout = True
+
+        if settings.get("everyone_ping_block", True):
+            if ("@everyone" in content or "@here" in content) and not message.author.guild_permissions.mention_everyone:
+                violations.append("@everyone / @here の不正使用")
+                action_delete = True
+                action_kick = True
+
+        if count_mentions(content) >= int(settings.get("mention_limit", 5)):
+            violations.append("メンション大量送信")
             action_delete = True
             action_timeout = True
 
-    if settings.get("everyone_ping_block", True):
-        if ("@everyone" in content or "@here" in content) and not message.author.guild_permissions.mention_everyone:
-            violations.append("@everyone / @here の不正使用")
-            action_delete = True
+        if settings.get("advanced_url", True):
+            for url in extract_urls(content):
+                if not is_url_allowed(url, whitelist):
+                    violations.append("許可外URL")
+                    action_delete = True
+                    break
 
-    if count_mentions(content) >= int(settings.get("mention_limit", 5)):
-        violations.append("メンション大量送信")
-        action_delete = True
-        action_timeout = True
+    # 招待リンクの扱いは update/anti_raid_strict.py に一本化した。
+    # ここにも同じ判定があったが、片方は削除のみ・片方は24時間タイムアウトで
+    # 挙動が食い違っていたため bot.py 側を廃止している（2026-09-10）。
 
-    if settings.get("invite_block", True) and has_invite(content):
-        violations.append("Discord招待リンク")
-        action_delete = True
-
+    # ── 緩めない判定（権限に関係なく必ず走らせる）────────────────
     if settings.get("scam_filter", True) and has_scam_pattern(content):
         violations.append("詐欺・フィッシング疑い")
         action_delete = True
         action_timeout = True
 
     if settings.get("token_leak_block", True) and has_token_leak(content):
-        violations.append("トークン形式の文字列")
+        violations.append("トークン形式の文字列（トークン漏洩）")
         action_delete = True
+        action_ban = True
 
     if settings.get("dangerous_files", True):
         for att in message.attachments:
@@ -197,29 +236,55 @@ async def inspect_security_message(message: discord.Message) -> bool:
                 action_delete = True
                 break
 
-    if settings.get("advanced_url", True):
-        for url in extract_urls(content):
-            if not is_url_allowed(url, whitelist):
-                violations.append(f"許可外URL")
-                action_delete = True
-                break
+    # 管理者・免除ロールに対しては、残す処分を1段軽くする。
+    # 誤検知で管理者が BAN されると復帰できず、サーバー運営が止まるため。
+    # 削除と通知は行うので、見逃しにはならない。
+    if trusted and violations:
+        action_ban = False
+        action_kick = False
+        action_timeout = False
+        violations.append("（信頼済みのため削除と通知のみ）")
 
     if not violations or not action_delete:
         return False
+
+    reason_text = ", ".join(violations)
 
     try:
         await message.delete()
     except (discord.Forbidden, discord.NotFound):
         pass
 
-    if action_timeout:
-        try:
-            await message.author.timeout(
-                timedelta(minutes=15),
-                reason="Akril Security: " + ", ".join(violations),
-            )
-        except discord.Forbidden:
-            pass
+    # 処分は重い順に1つだけ適用する。
+    # BAN したあとにタイムアウトを試みても意味がないため。
+    from update._enforce import apply_ban, apply_kick, apply_timeout
+    from update.awl import ACT_DELETE, record_action
+
+    if action_ban:
+        _ok, taken = await apply_ban(
+            bot, message.author,
+            reason=reason_text, source="bot.inspect_security_message",
+            detail=f"#{message.channel.name} での投稿",
+        )
+    elif action_kick:
+        _ok, taken = await apply_kick(
+            bot, message.author,
+            reason=reason_text, source="bot.inspect_security_message",
+            detail=f"#{message.channel.name} での投稿",
+        )
+    elif action_timeout:
+        _ok, taken = await apply_timeout(
+            bot, message.author, timedelta(minutes=15),
+            reason=reason_text, source="bot.inspect_security_message",
+            detail=f"#{message.channel.name} での投稿",
+        )
+    else:
+        record_action(
+            message.guild.id, message.author, ACT_DELETE,
+            reason=reason_text, source="bot.inspect_security_message",
+            detail=content[:200], channel=message.channel,
+        )
+        taken = "メッセージを削除しました"
 
     await send_security_alert(
         message.guild,
@@ -227,7 +292,8 @@ async def inspect_security_message(message: discord.Message) -> bool:
         "🛡️ セキュリティ — メッセージをブロック",
         f"**ユーザー:** {message.author.mention}\n"
         f"**チャンネル:** {message.channel.mention}\n"
-        f"**理由:** " + ", ".join(violations),
+        f"**理由:** {reason_text}\n"
+        f"**Akril の対応:** {taken}",
         get_guild_data,
         color=discord.Color.red(),
     )
@@ -332,6 +398,14 @@ async def on_message(message):
         return
 
     if isinstance(message.channel, discord.DMChannel):
+        # 認証（captcha モード）の回答を DM で受けている最中は、
+        # その DM を通報として管理者へ流してはいけない。先に認証側へ渡す。
+        try:
+            from update.auth_button import handle_auth_dm
+            if await handle_auth_dm(message):
+                return
+        except Exception as e:  # noqa: BLE001 — 認証側の失敗で通報経路を止めない
+            print(f"[Auth] DM 振り分けに失敗: {type(e).__name__}: {e}")
         await handle_dm_report(message)
         return
 
@@ -421,28 +495,43 @@ async def on_message(message):
     if g_data["toggles"]["url_filter"]:
         urls = extract_urls(message.content or "")
         if urls:
-            blocked = [u for u in urls if not is_url_allowed(u, whitelist)]
-            if blocked:
-                await message.delete()
-                log_ch_id = g_data["channels"].get("url_log")
-                if log_ch_id:
-                    log_ch = message.guild.get_channel(log_ch_id)
-                    if log_ch:
-                        embed = create_embed(
-                            "🔗 不正なURLをブロックしました",
-                            f"**送信者:** {message.author.mention}\n**チャンネル:** {message.channel.mention}\n**内容:** {message.content[:1500]}",
-                            discord.Color.orange(),
-                        )
-                        view = RestoreMessageView(message, message.author)
-                        await log_ch.send(embed=embed, view=view)
-                warn_msg = await message.channel.send(
-                    embed=create_embed("警告", f"{message.author.mention} 許可されていないURLが含まれていたため削除しました。", discord.Color.red())
-                )
-                await asyncio.sleep(5)
-                try:
-                    await warn_msg.delete()
-                except discord.NotFound:
-                    pass
+            # ① URLバイパスロール確認（バイパスロール所持者はスキップ）
+            _url_sec = get_guild_security_settings(message.guild.id, data_store=data_store, config=config)
+            _bypass_ids = {int(r) for r in _url_sec.get("url_bypass_role_ids", []) if r}
+            _author_role_ids = {r.id for r in message.author.roles}
+            if not (_bypass_ids & _author_role_ids):
+                # ② Discord GIFピッカーのURLを除外（gifv embedのホストはスキップ）
+                gifv_hosts = {
+                    normalize_host(e.url)
+                    for e in message.embeds
+                    if e.type == "gifv" and e.url and normalize_host(e.url)
+                }
+                blocked = [
+                    u for u in urls
+                    if not is_url_allowed(u, whitelist)
+                    and normalize_host(u) not in gifv_hosts
+                ]
+                if blocked:
+                    await message.delete()
+                    log_ch_id = g_data["channels"].get("url_log")
+                    if log_ch_id:
+                        log_ch = message.guild.get_channel(log_ch_id)
+                        if log_ch:
+                            embed = create_embed(
+                                "🔗 不正なURLをブロックしました",
+                                f"**送信者:** {message.author.mention}\n**チャンネル:** {message.channel.mention}\n**内容:** {message.content[:1500]}",
+                                discord.Color.orange(),
+                            )
+                            view = RestoreMessageView(message, message.author)
+                            await log_ch.send(embed=embed, view=view)
+                    warn_msg = await message.channel.send(
+                        embed=create_embed("警告", f"{message.author.mention} 許可されていないURLが含まれていたため削除しました。", discord.Color.red())
+                    )
+                    await asyncio.sleep(5)
+                    try:
+                        await warn_msg.delete()
+                    except discord.NotFound:
+                        pass
                 return
 
     if g_data["toggles"]["vt_scan"] and message.attachments and config.get("vt_api_key"):
@@ -547,7 +636,7 @@ async def on_member_join(member):
                 )
                 embed = create_embed(
                     "📥 メンバー入室",
-                    f"{member.mention} がサーバーに参加しました。\n\n**アカウント作成日:** {created_at}\n{warning}",
+                    f"{_display(member)} がサーバーに参加しました。\n\n**アカウント作成日:** {created_at}\n{warning}",
                     discord.Color.green(),
                 )
                 embed.set_thumbnail(url=member.display_avatar.url if member.display_avatar else None)
@@ -577,11 +666,53 @@ async def on_member_remove(member):
     channel = member.guild.get_channel(ch_id)
     if not channel:
         return
-    embed = create_embed(
-        "📤 メンバー退出",
-        f"{member.name} ({member.id}) がサーバーから退出しました。",
-        discord.Color.dark_gray(),
-    )
+
+    # 監査ログを確認して BAN / Kick / 自主退出 を判別
+    action_type = "leave"
+    executor    = None
+    reason_str  = None
+
+    try:
+        await asyncio.sleep(0.8)  # 監査ログの反映を待つ
+        async for entry in member.guild.audit_logs(limit=8):
+            if not (entry.target and entry.target.id == member.id):
+                continue
+            if entry.action == discord.AuditLogAction.ban:
+                action_type = "ban"
+                executor    = entry.user
+                reason_str  = entry.reason
+                break
+    except discord.Forbidden:
+        pass  # 監査ログの閲覧権限がない場合は退出として扱う
+
+    if action_type == "ban":
+        embed = discord.Embed(
+            title="🔨 メンバーがBANされました",
+            color=discord.Color.dark_red(),
+        )
+        embed.add_field(
+            name="対象",
+            value=f"{_display(member)}\n`{member.id}`",
+            inline=True,
+        )
+        embed.add_field(
+            name="実行者",
+            value=_display(executor) if executor else "不明",
+            inline=True,
+        )
+        embed.add_field(
+            name="理由",
+            value=reason_str or "理由なし",
+            inline=False,
+        )
+
+    else:
+        embed = create_embed(
+            "📤 メンバー退出",
+            f"{_display(member)}\n`{member.id}` がサーバーから退出しました。",
+            discord.Color.dark_gray(),
+        )
+
     await channel.send(embed=embed)
 
 
@@ -596,7 +727,7 @@ async def on_member_update(before, after):
                 added_roles = [r for r in after.roles if r not in before.roles]
                 removed_roles = [r for r in before.roles if r not in after.roles]
                 if added_roles or removed_roles:
-                    desc = f"**対象ユーザー:** {after.mention}\n\n"
+                    desc = f"**対象ユーザー:** {_display(after)}\n\n"
                     if added_roles:
                         desc += "**付与されたロール:**\n" + "\n".join(f"➕ {r.mention}" for r in added_roles) + "\n\n"
                     if removed_roles:
@@ -658,22 +789,6 @@ async def on_raw_reaction_remove(payload):
                 await member.remove_roles(role, reason="リアクションロール剥奪")
             except discord.Forbidden:
                 pass
-
-
-@bot.command()
-@commands.has_permissions(manage_messages=True)
-async def purge_user(ctx, user: Union[discord.Member, discord.User], limit: int = 100):
-    limit = min(max(limit, 1), 500)
-
-    def check_user(msg):
-        return msg.author.id == user.id
-
-    deleted = await ctx.channel.purge(limit=limit, check=check_user)
-    await ctx.send(
-        f"🧹 {user.name} (ID: {user.id}) さんのメッセージを {len(deleted)} 件削除しました。",
-        delete_after=5,
-    )
-
 
 @bot.command()
 @commands.has_permissions(administrator=True)
@@ -807,7 +922,8 @@ async def settings(ctx):
     role_text += f"**認証ロール:** {f'<@&{auth_role_id}>' if auth_role_id else '未設定'}"
 
     sec = get_guild_security_settings(ctx.guild.id, data_store=data_store, config=config)
-    sec_on = sum(1 for k in ("invite_block", "scam_filter", "advanced_url") if sec.get(k))
+    # invite_block は anti_raid_strict.py へ一本化したためここでは数えない
+    sec_on = sum(1 for k in ("token_leak_block", "scam_filter", "advanced_url") if sec.get(k))
     embed = create_embed(f"⚙️ サーバー設定 ({ctx.guild.name})", "現在のボットの稼働状況です。")
     embed.add_field(name="チャンネル設定", value=ch_text, inline=False)
     embed.add_field(name="モジュール状況", value=tg_text, inline=False)
